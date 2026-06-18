@@ -1,0 +1,25 @@
+# This file configures ruff (lint + format) and records project metadata.
+# It is NOT used at runtime: the engine runs via `uv run --no-project`, which
+# ignores this file, and each script declares its own deps via PEP 723 inline
+# metadata (stdlib only). So this never affects the zero-dependency guarantee.
+
+[project]
+name = "vsix-supply-chain-scan"
+version = "1.0.0"
+description = "Triage installed VS Code extensions for supply-chain tampering."
+requires-python = ">=3.11"
+dependencies = []
+
+[tool.ruff]
+target-version = "py311"
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "S", "BLE", "C4", "SIM"]
+# Line length is governed by the formatter; do not double-report it as a lint.
+ignore = ["E501"]
+
+[tool.ruff.lint.per-file-ignores]
+# Tests use assert; the audit engine's deliberate broad-except blocks keep a
+# sweep from crashing on one extension and are annotated with `# noqa: BLE001`.
+"tests/*" = ["S101"]
