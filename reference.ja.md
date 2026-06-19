@@ -55,7 +55,7 @@
 | `unsigned` | warn | 署名が無い |
 | `signature_ok` / `checksum_ok` / `cross_source` / `diff_clean` / `network_or_process` / `bidi_control` / `size_jump` / `update_available` / `github_release` / `not_in_registries` / `signature_unverified` / `disabled` | info | 証跡・文脈 (`disabled` は無効化拡張を名前指定した時のみ) |
 
-## 署名検証の正直なスコープ
+## 署名検証のスコープ
 
 全ファイルの SHA-256 (とパッケージ封印) を再計算して署名済み `.signature.manifest` と照合する (= 改竄検出)。Open VSX の公開 SHA-256 も照合し、CMS の署名者名を `openssl` で抽出する。Microsoft / Open VSX のルートまでの完全な X.509 チェーン検証は範囲外なので、`signature_ok` は「バイト列が署名対象と一致」を意味し「署名者が Microsoft であると証明できた」ではない。(Marketplace のマニフェストキーは base64 パス、ダイジェストは `digests.sha256` の下。)
 

@@ -2,6 +2,11 @@ English | [日本語](README.ja.md)
 
 # vsix-supply-chain-scan
 
+<p align="center">
+  <a href="img/demo1_en.png"><img src="img/demo1_en.png" alt="Auditing extensions and investigating the findings it flags" width="49%"></a>
+  <a href="img/demo2_en.png"><img src="img/demo2_en.png" alt="The triage report with per-extension verdicts" width="49%"></a>
+</p>
+
 A Claude Code skill that triages installed VS Code extensions for supply-chain
 tampering and hands you a dossier to investigate.
 

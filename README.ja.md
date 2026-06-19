@@ -2,7 +2,12 @@
 
 # vsix-supply-chain-scan
 
-インストール済みの VS Code 拡張をサプライチェーン改竄の観点でトリアージし、調査資料を渡す Claude Code skill です。
+<p align="center">
+  <a href="img/demo1_ja.png"><img src="img/demo1_ja.png" alt="拡張を監査して調査する様子" width="49%"></a>
+  <a href="img/demo2_ja.png"><img src="img/demo2_ja.png" alt="拡張ごとの verdict が並ぶトリアージ結果" width="49%"></a>
+</p>
+
+インストール済みの VS Code 拡張をサプライチェーン改竄の観点でトリアージし、調査をする Claude Code skill です。
 
 ## なぜ
 
@@ -10,14 +15,14 @@
 
 ## 何をするか
 
-各インストール拡張について、VS Code が提示する更新 (インストール元の stable/pre-release チャンネルで、かつインストール済み VS Code バージョンと互換なもの) を確認し、無効化された拡張はスキップします。更新のある拡張は候補パッケージを DL して展開し、調査資料を作ります。
+各インストール拡張について、VS Code が提示する更新 (インストール元の stable/pre-release チャンネルで、かつインストール済み VS Code バージョンと互換なもの) を確認します。このとき、無効化された拡張はスキップします。更新のある拡張は候補パッケージを DL して展開し、調査資料を作ります。
 
 - **整合性**：全ファイルの SHA-256 を署名マニフェストと再照合 (Marketplace と Open VSX)、公開チェックサムも確認。
 - **素性**：publisher GUID 変更、リポジトリ変更、削除、VS Code の悪性拡張ブロックリスト。
 - **一貫性**：Marketplace 対 Open VSX 対 GitHub Release。
 - **コード**：不可視 Unicode ペイロード、ネイティブバイナリ、install hook、難読化、依存追加、インストール済みとの差分。
 
-少しでも怪しければフラグを立て、優先度の verdict (`CRITICAL` / `FLAGGED` / `CLEAR`) を、展開パス、変更ファイル、調査ヒント (そのバージョンの報告済み問題や最新の攻撃手法を Web 検索するよう促すものを含む) とともに報告します。アップデートやインストールは一切行いません。verdict は優先度を示すもので、安全を保証するものではありません。
+少しでも怪しければフラグを立て、優先度の verdict (`CRITICAL` / `FLAGGED` / `CLEAR`) を、展開パス、変更ファイル、調査ヒント (そのバージョンの報告済み問題や最新の攻撃手法を Web 検索するよう促すものを含む) とともに報告します。報告された内容を Agent が精査することで、静的検査では判断できない部分を補完します。
 
 ## インストール
 
@@ -47,7 +52,7 @@ git clone https://github.com/dnpp73/vsix-supply-chain-scan <project>/.claude/ski
 
 ## 仕組み
 
-チェック、verdict、出力スキーマ、署名検証の正直なスコープは **[reference.ja.md](reference.ja.md)** / **[reference.md](reference.md)** を参照してください。
+チェック、verdict、出力スキーマ、署名検証のスコープは **[reference.ja.md](reference.ja.md)** / **[reference.md](reference.md)** を参照してください。
 
 ## 開発
 
