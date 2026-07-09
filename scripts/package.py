@@ -15,8 +15,6 @@ from __future__ import annotations
 
 import base64
 import binascii
-import contextlib
-import gzip
 import hashlib
 import json
 import os
@@ -24,7 +22,6 @@ import re
 import shutil
 import subprocess
 import tempfile
-import urllib.request
 import zipfile
 from dataclasses import dataclass, field
 from io import BytesIO
@@ -41,15 +38,10 @@ def _sha256(data: bytes) -> str:
 
 
 def download(url: str) -> bytes:
-    req = urllib.request.Request(url, headers={"User-Agent": registry.USER_AGENT})  # noqa: S310
-    with urllib.request.urlopen(req, timeout=registry.TIMEOUT) as resp:  # noqa: S310
-        body = resp.read()
-        if resp.headers.get("Content-Encoding") == "gzip":
-            body = gzip.decompress(body)
-    if body[:2] == b"\x1f\x8b" and body[:4] != b"PK\x03\x04":
-        with contextlib.suppress(OSError):
-            body = gzip.decompress(body)
-    return body
+    """Fetch a VSIX or signature asset. Delegates to the shared transport in
+    ``registry`` so downloads get the same gzip handling and transient-failure
+    retries as metadata calls."""
+    return registry.request(url)
 
 
 def persist(data: bytes, dest_dir: str | Path) -> dict:

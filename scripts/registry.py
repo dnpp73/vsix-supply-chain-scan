@@ -10,9 +10,12 @@ audit degrades gracefully.
 
 from __future__ import annotations
 
+import contextlib
 import gzip
+import http.client
 import json
 import re
+import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
@@ -20,6 +23,9 @@ from typing import Any
 
 USER_AGENT = "vsix-supply-chain-scan/1.0"
 TIMEOUT = 30
+RETRY_ATTEMPTS = 3
+RETRY_BACKOFF = 0.5  # seconds; exponential (waits 0.5s then 1.0s between attempts)
+_RETRYABLE_STATUS = frozenset({429, 500, 502, 503, 504})
 
 
 @dataclass
@@ -70,20 +76,49 @@ class Assets:
 # --------------------------------------------------------------------------- #
 # HTTP + version helpers
 # --------------------------------------------------------------------------- #
-def _request(url, *, data=None, headers=None, method=None) -> bytes:
-    hdrs = {"User-Agent": USER_AGENT}
+def _is_retryable(exc: Exception) -> bool:
+    """Transient failures worth another attempt: truncated reads, timeouts,
+    dropped connections, and the handful of retryable HTTP status codes.
+    Permanent failures (404, 403, a malformed request) are not retried."""
+    if isinstance(exc, urllib.error.HTTPError):
+        return exc.code in _RETRYABLE_STATUS
+    return isinstance(
+        exc,
+        (http.client.IncompleteRead, http.client.HTTPException, urllib.error.URLError, ConnectionError, TimeoutError),
+    )
+
+
+def request(url, *, data=None, headers=None, method=None) -> bytes:
+    """HTTP transport shared by every registry and VSIX fetch. Requests gzip --
+    large Marketplace responses are otherwise sent uncompressed and get truncated
+    mid-stream (an ``IncompleteRead``) -- and retries transient failures with
+    exponential backoff. The body is returned decompressed whether the server
+    signalled ``Content-Encoding: gzip`` or sent a raw gzip stream."""
+    hdrs = {"User-Agent": USER_AGENT, "Accept-Encoding": "gzip"}
     if headers:
         hdrs.update(headers)
-    req = urllib.request.Request(url, data=data, headers=hdrs, method=method)  # noqa: S310
-    with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:  # noqa: S310
-        body = resp.read()
-        if resp.headers.get("Content-Encoding") == "gzip":
-            body = gzip.decompress(body)
-    return body
+    last_exc: Exception = RuntimeError("no request attempted")
+    for attempt in range(RETRY_ATTEMPTS):
+        req = urllib.request.Request(url, data=data, headers=hdrs, method=method)  # noqa: S310
+        try:
+            with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:  # noqa: S310
+                body = resp.read()
+                if resp.headers.get("Content-Encoding") == "gzip":
+                    body = gzip.decompress(body)
+            if body[:2] == b"\x1f\x8b" and body[:4] != b"PK\x03\x04":
+                with contextlib.suppress(OSError):
+                    body = gzip.decompress(body)
+            return body
+        except Exception as exc:  # noqa: BLE001
+            last_exc = exc
+            if attempt + 1 >= RETRY_ATTEMPTS or not _is_retryable(exc):
+                raise
+            time.sleep(RETRY_BACKOFF * (2**attempt))
+    raise last_exc
 
 
 def _get_json(url, headers=None) -> Any:
-    return json.loads(_request(url, headers=headers).decode("utf-8"))
+    return json.loads(request(url, headers=headers).decode("utf-8"))
 
 
 def _http_error(exc: Exception) -> str:
@@ -215,7 +250,7 @@ def marketplace_metadata(ext_id: str) -> ExtMeta:
     ).encode("utf-8")
     try:
         data = json.loads(
-            _request(MARKETPLACE_QUERY, data=body, headers=_MARKETPLACE_HEADERS, method="POST").decode("utf-8")
+            request(MARKETPLACE_QUERY, data=body, headers=_MARKETPLACE_HEADERS, method="POST").decode("utf-8")
         )
     except Exception as exc:  # noqa: BLE001
         meta.error = _http_error(exc)
