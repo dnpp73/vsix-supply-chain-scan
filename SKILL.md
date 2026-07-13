@@ -2,7 +2,7 @@
 name: vsix-supply-chain-scan
 description: Triage installed VS Code extensions for supply-chain tampering before trusting an update. Detects GlassWorm-style invisible-Unicode payloads, native-binary droppers, malicious install hooks, publisher/repo changes, and integrity mismatches; downloads and extracts candidate packages and returns a dossier (changed files, paths, GitHub URLs, investigation hints) to dig into. Use when reviewing extension updates or sweeping installed extensions.
 disable-model-invocation: true
-argument-hint: "[publisher.extension-id]"
+argument-hint: "[publisher.extension-id ...]"
 metadata:
   language: en
   author: Yusuke Sugamiya (https://github.com/dnpp73)
@@ -28,7 +28,7 @@ fails it prints `vsix-supply-chain-scan: PREREQUISITE FAILED:` with a `Why:` and
 
 - no argument → check every installed extension for an update and build a
   dossier for the ones with an update; up-to-date extensions collapse to a count.
-- `publisher.name` → audit that one extension (update or not).
+- `publisher.name [publisher.name ...]` → audit those extensions (update or not).
 - `--all` → audit every installed extension, comparing on-disk files to the
   registry copy (catches already-installed or locally tampered extensions); slow.
 - `-v` → finding details and progress.

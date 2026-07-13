@@ -39,9 +39,14 @@ git clone https://github.com/dnpp73/vsix-supply-chain-scan <project>/.claude/ski
 ## 使い方
 
 ```
-/vsix-supply-chain-scan                    # 更新のある拡張を監査
-/vsix-supply-chain-scan ms-python.python   # 1 つの拡張を監査
-/vsix-supply-chain-scan --all              # 全インストール拡張を監査 (低速。ローカル改竄も検査)
+# 更新のある拡張を監査
+/vsix-supply-chain-scan
+
+# 指定した拡張を監査
+/vsix-supply-chain-scan ms-python.python eamodio.gitlens
+
+# 全インストール拡張を監査 (低速。ローカル改竄も検査)
+/vsix-supply-chain-scan --all
 ```
 
 `-v` で finding の detail と進捗。エンジンは `<work_dir>/report.json` を書き、DL したパッケージを `<work_dir>` に展開します (パスは最終行に表示)。

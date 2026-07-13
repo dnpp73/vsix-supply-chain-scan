@@ -25,9 +25,15 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="vsix-supply-chain-scan",
         description="Triage installed VS Code extensions for supply-chain tampering.",
-        epilog="With no id, audits extensions that have an update; --all audits every installed extension.",
+        epilog="With no id, audits extensions that have an update; one or more ids audit "
+        "those extensions; --all audits every installed extension.",
     )
-    parser.add_argument("extension_id", nargs="?", help="audit one extension by id (e.g. ms-python.python)")
+    parser.add_argument(
+        "extension_ids",
+        nargs="*",
+        metavar="extension_id",
+        help="audit specific extensions by id (e.g. ms-python.python), update or not",
+    )
     parser.add_argument(
         "--all", action="store_true", help="audit every installed extension, not just ones with an update"
     )
@@ -56,8 +62,8 @@ def _print_dossier(artifacts: dict, hints: list[str]) -> None:
         print(f"        → {hint}")
 
 
-def _render(results, out_path, *, verbose: bool, single: bool, skipped: int = 0) -> None:
-    shown = results if single else [r for r in results if r.update or r.verdict != V_CLEAR]
+def _render(results, out_path, *, verbose: bool, explicit: bool, skipped: int = 0) -> None:
+    shown = results if explicit else [r for r in results if r.update or r.verdict != V_CLEAR]
     width = max((len(r.id) for r in shown), default=10)
     print(f"\nvsix-supply-chain-scan: {len(results)} extension(s) checked\n")
     for r in shown:
@@ -69,7 +75,7 @@ def _render(results, out_path, *, verbose: bool, single: bool, skipped: int = 0)
                 print(f"          {finding.detail}")
         _print_dossier(r.artifacts, r.hints)
     hidden = len(results) - len(shown)
-    if hidden and not single:
+    if hidden and not explicit:
         print(f"  (+{hidden} up to date with no findings)")
     if skipped:
         print(f"  (+{skipped} disabled, skipped)")
@@ -82,12 +88,16 @@ def _render(results, out_path, *, verbose: bool, single: bool, skipped: int = 0)
 
 def main(argv: list[str]) -> int:
     args = _parse_args(argv)
-    target = args.extension_id
-    items = inventory.installed(target)
+    targets = args.extension_ids
+    items = inventory.installed(targets)
+    if targets:
+        found = {i.id.lower() for i in items}
+        for target in targets:
+            if target.lower() not in found:
+                print(f"no installed extension matched: {target}", file=sys.stderr)
     if not items:
-        print(
-            f"no installed extension matched: {target}" if target else "no installed extensions found", file=sys.stderr
-        )
+        if not targets:
+            print("no installed extensions found", file=sys.stderr)
         return 1
 
     vscode = inventory.vscode_version()
@@ -95,12 +105,13 @@ def main(argv: list[str]) -> int:
     work_dir.mkdir(parents=True, exist_ok=True)
 
     skipped = 0
-    if target:
-        results = [audit.audit_extension(items[0], vscode_version=vscode, always_deep=True, work_dir=work_dir)]
+    progress = _progress if args.verbose else None
+    if targets:
+        # named extensions are always deep-audited, disabled or not
+        results = audit.audit_all(items, vscode_version=vscode, always_deep=True, work_dir=work_dir, progress=progress)
     else:
         active = [i for i in items if i.enabled or i.malicious]  # skip disabled, never hide a malicious one
         skipped = len(items) - len(active)
-        progress = _progress if args.verbose else None
         results = audit.audit_all(
             active, vscode_version=vscode, always_deep=args.all, work_dir=work_dir, progress=progress
         )
@@ -115,7 +126,7 @@ def main(argv: list[str]) -> int:
     }
     out_path = work_dir / "report.json"
     out_path.write_text(json.dumps(report, indent=2))
-    _render(results, out_path, verbose=args.verbose, single=bool(target), skipped=skipped)
+    _render(results, out_path, verbose=args.verbose, explicit=bool(targets), skipped=skipped)
     return 0
 
 

@@ -21,7 +21,7 @@ import urllib.request
 from dataclasses import dataclass, field
 from typing import Any
 
-USER_AGENT = "vsix-supply-chain-scan/1.0"
+USER_AGENT = "vsix-supply-chain-scan/1.1"
 TIMEOUT = 30
 RETRY_ATTEMPTS = 3
 RETRY_BACKOFF = 0.5  # seconds; exponential (waits 0.5s then 1.0s between attempts)
@@ -132,6 +132,37 @@ def split_id(ext_id: str) -> tuple[str, str]:
     return publisher, name
 
 
+# Placeholder values registries and VS Code use for platform-neutral builds.
+_NO_PLATFORM = frozenset({"", "undefined", "universal", "unknown", "none", "null"})
+
+
+def normalize_target_platform(value) -> str | None:
+    """Collapse the placeholder ``targetPlatform`` values ("undefined",
+    "universal", ...) to None so only real platform qualifiers such as
+    ``darwin-arm64`` survive."""
+    if not isinstance(value, str):
+        return None
+    value = value.strip().lower()
+    return None if value in _NO_PLATFORM else value
+
+
+def _match_platform_entry(entries: list[dict], target_platform: str | None) -> dict | None:
+    """Pick the version entry built for ``target_platform``. Platform-specific
+    extensions publish one entry per platform under the same version number;
+    prefer the installed platform's, then a platform-neutral entry, then the
+    first."""
+    if not entries:
+        return None
+    if target_platform:
+        for entry in entries:
+            if normalize_target_platform(entry.get("targetPlatform")) == target_platform:
+                return entry
+    for entry in entries:
+        if normalize_target_platform(entry.get("targetPlatform")) is None:
+            return entry
+    return entries[0]
+
+
 def _vkey(version: str) -> tuple:
     version = version or ""
     core = re.split(r"[-+]", version, maxsplit=1)[0]
@@ -188,20 +219,32 @@ def openvsx_metadata(ext_id: str) -> ExtMeta:
     return meta
 
 
-def openvsx_assets(ext_id: str, version: str | None) -> Assets:
+def _openvsx_version_urls(namespace: str, name: str, version: str | None, target_platform: str | None) -> list[str]:
+    """Candidate metadata URLs, most specific first: the platform-qualified
+    endpoint (``/{target}/{version}``) before the plain one, which returns an
+    arbitrary platform's build for platform-specific extensions."""
+    base = f"{OPENVSX_API}/{namespace}/{name}"
+    urls = []
+    if version and target_platform:
+        urls.append(f"{base}/{target_platform}/{version}")
+    urls.append(f"{base}/{version}" if version else base)
+    return urls
+
+
+def openvsx_assets(ext_id: str, version: str | None, target_platform: str | None = None) -> Assets:
     namespace, name = split_id(ext_id)
-    url = f"{OPENVSX_API}/{namespace}/{name}"
-    if version:
-        url = f"{url}/{version}"
-    try:
-        files = (_get_json(url).get("files")) or {}
-    except Exception:  # noqa: BLE001
-        return Assets()
-    return Assets(
-        vsix=files.get("download"),
-        signature=files.get("signature"),
-        sha256=files.get("sha256"),
-    )
+    for url in _openvsx_version_urls(namespace, name, version, target_platform):
+        try:
+            files = (_get_json(url).get("files")) or {}
+        except Exception:  # noqa: BLE001, S112  # a missing platform build 404s; fall through to the next URL
+            continue
+        if files.get("download"):
+            return Assets(
+                vsix=files.get("download"),
+                signature=files.get("signature"),
+                sha256=files.get("sha256"),
+            )
+    return Assets()
 
 
 # --------------------------------------------------------------------------- #
@@ -282,9 +325,10 @@ def marketplace_metadata(ext_id: str) -> ExtMeta:
     return meta
 
 
-def marketplace_assets(meta: ExtMeta, version: str | None) -> Assets:
+def marketplace_assets(meta: ExtMeta, version: str | None, target_platform: str | None = None) -> Assets:
     versions = meta.raw.get("versions") or []
-    entry = next((v for v in versions if v.get("version") == version), versions[0] if versions else None)
+    same_version = [v for v in versions if v.get("version") == version]
+    entry = _match_platform_entry(same_version or versions[:1], target_platform)
     if not entry:
         return Assets()
     by_type = {f.get("assetType"): f.get("source") for f in (entry.get("files") or [])}

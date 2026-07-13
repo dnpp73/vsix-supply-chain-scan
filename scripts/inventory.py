@@ -10,8 +10,11 @@ import json
 import os
 import sqlite3
 import subprocess
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
+
+from registry import normalize_target_platform
 
 EXTENSIONS_DIR = Path.home() / ".vscode" / "extensions"
 
@@ -33,6 +36,7 @@ class Installed:
     malicious: bool = False  # on VS Code's marketplace blocklist
     repo: str | None = None
     directory: str | None = None
+    target_platform: str | None = None  # e.g. darwin-arm64; None for platform-neutral builds
 
 
 def _repo_of(directory: Path) -> str | None:
@@ -117,9 +121,24 @@ def _from_extensions_json() -> list[Installed]:
                 prerelease=bool(meta.get("preRelease") or meta.get("isPreReleaseVersion")),
                 repo=_repo_of(directory) if directory and directory.is_dir() else None,
                 directory=str(directory) if directory else None,
+                target_platform=normalize_target_platform(entry.get("targetPlatform") or meta.get("targetPlatform")),
             )
         )
     return out
+
+
+def _locate_directory(ext_id: str, version: str) -> tuple[Path | None, str | None]:
+    """The on-disk directory of an installed extension, and the target platform
+    it was built for. Platform-specific builds append the platform to the
+    directory name (``publisher.name-1.2.3-darwin-arm64``)."""
+    exact = EXTENSIONS_DIR / f"{ext_id}-{version}"
+    if exact.is_dir():
+        return exact, None
+    prefix = f"{ext_id}-{version}-"
+    for candidate in sorted(EXTENSIONS_DIR.glob(f"{prefix}*")):
+        if candidate.is_dir():
+            return candidate, normalize_target_platform(candidate.name[len(prefix) :])
+    return None, None
 
 
 def _from_code_cli() -> list[Installed]:
@@ -138,23 +157,24 @@ def _from_code_cli() -> list[Installed]:
         ext_id, _, version = line.strip().partition("@")
         if not ext_id or not version:
             continue
-        directory = EXTENSIONS_DIR / f"{ext_id}-{version}"
-        present = directory.is_dir()
+        directory, target_platform = _locate_directory(ext_id, version)
         items.append(
             Installed(
                 id=ext_id,
                 version=version,
-                repo=_repo_of(directory) if present else None,
-                directory=str(directory) if present else None,
+                repo=_repo_of(directory) if directory else None,
+                directory=str(directory) if directory else None,
+                target_platform=target_platform,
             )
         )
     return items
 
 
-def installed(target: str | None = None) -> list[Installed]:
+def installed(targets: Sequence[str] | None = None) -> list[Installed]:
     items = _from_extensions_json() if (EXTENSIONS_DIR / "extensions.json").is_file() else _from_code_cli()
-    if target:
-        items = [i for i in items if i.id.lower() == target.lower()]
+    if targets:
+        wanted = {t.lower() for t in targets}
+        items = [i for i in items if i.id.lower() in wanted]
     disabled, malicious = _disabled_ids(), _malicious_ids()
     for item in items:
         item.enabled = item.id not in disabled

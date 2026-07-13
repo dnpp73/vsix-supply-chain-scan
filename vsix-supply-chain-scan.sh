@@ -4,9 +4,9 @@
 #
 # Runs preflight checks (uv, the engine, the VS Code extensions directory, and
 # an enumerable inventory) and prints LLM-friendly errors with a remediation for
-# each, then hands off to the Python audit engine. Any argument is passed
-# through as the extension id to deep-audit; with no argument every installed
-# extension is audited.
+# each, then hands off to the Python audit engine. Arguments are passed through
+# as extension ids to deep-audit; with no argument every installed extension is
+# audited.
 
 set -eu
 
@@ -54,5 +54,5 @@ if [ ! -f "$ext_dir/extensions.json" ]; then
     "open VS Code once to generate extensions.json, or install the 'code' shell command (Command Palette: 'Shell Command: Install code command in PATH')"
 fi
 
-# Preflight passed -- run the engine, passing through an optional extension id.
+# Preflight passed -- run the engine, passing through any extension ids.
 exec uv run --no-project "$engine" "$@"

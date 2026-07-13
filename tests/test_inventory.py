@@ -80,6 +80,64 @@ class InstalledFromDisk(unittest.TestCase):
         (item,) = inventory.installed()
         self.assertFalse(item.enabled)
 
+    def test_target_platform_read_from_metadata(self):
+        # VS Code records "undefined" for platform-neutral installs and the
+        # real platform (e.g. darwin-arm64) for platform-specific ones.
+        ext_dir = Path(tempfile.mkdtemp())
+        (ext_dir / "extensions.json").write_text(
+            json.dumps(
+                [
+                    {
+                        "identifier": {"id": "platform.ext"},
+                        "version": "1.0.0",
+                        "metadata": {"targetPlatform": "darwin-arm64"},
+                    },
+                    {
+                        "identifier": {"id": "neutral.ext"},
+                        "version": "1.0.0",
+                        "metadata": {"targetPlatform": "undefined"},
+                    },
+                ]
+            )
+        )
+        self._point_at(ext_dir=ext_dir, state="/nonexistent/state.vscdb")
+        items = {i.id: i for i in inventory.installed()}
+        self.assertEqual(items["platform.ext"].target_platform, "darwin-arm64")
+        self.assertIsNone(items["neutral.ext"].target_platform)
+
+    def test_multiple_targets_filter_by_id(self):
+        ext_dir = Path(tempfile.mkdtemp())
+        (ext_dir / "extensions.json").write_text(
+            json.dumps([{"identifier": {"id": f"pub.ext{n}"}, "version": "1.0.0", "metadata": {}} for n in (1, 2, 3)])
+        )
+        self._point_at(ext_dir=ext_dir, state="/nonexistent/state.vscdb")
+        items = inventory.installed(["Pub.Ext1", "pub.ext3", "no.match"])
+        self.assertEqual({i.id for i in items}, {"pub.ext1", "pub.ext3"})
+
+
+class LocateDirectory(unittest.TestCase):
+    def test_platform_suffixed_directory_is_found(self):
+        # `code --list-extensions` reports id@version only; platform-specific
+        # installs live in a directory with the platform appended.
+        ext_dir = Path(tempfile.mkdtemp())
+        (ext_dir / "pub.ext-1.0.0-darwin-arm64").mkdir()
+        original = inventory.EXTENSIONS_DIR
+        inventory.EXTENSIONS_DIR = ext_dir
+        self.addCleanup(setattr, inventory, "EXTENSIONS_DIR", original)
+        directory, target_platform = inventory._locate_directory("pub.ext", "1.0.0")
+        self.assertEqual(directory, ext_dir / "pub.ext-1.0.0-darwin-arm64")
+        self.assertEqual(target_platform, "darwin-arm64")
+
+    def test_exact_directory_has_no_platform(self):
+        ext_dir = Path(tempfile.mkdtemp())
+        (ext_dir / "pub.ext-1.0.0").mkdir()
+        original = inventory.EXTENSIONS_DIR
+        inventory.EXTENSIONS_DIR = ext_dir
+        self.addCleanup(setattr, inventory, "EXTENSIONS_DIR", original)
+        directory, target_platform = inventory._locate_directory("pub.ext", "1.0.0")
+        self.assertEqual(directory, ext_dir / "pub.ext-1.0.0")
+        self.assertIsNone(target_platform)
+
 
 class BlocklistParsing(unittest.TestCase):
     def _use(self, path):

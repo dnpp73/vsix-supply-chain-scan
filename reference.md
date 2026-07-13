@@ -13,7 +13,7 @@ decide. The verdict ranks priority; it is not proof.
 ## Modes
 
 - (default) audit extensions that have an update on their installed channel.
-- `<publisher.name>` audit one extension, update or not.
+- `<publisher.name> [...]` audit the named extensions, update or not.
 - `--all` audit every installed extension and compare its on-disk files to the
   registry copy (detects local tampering or already-installed compromise); slow.
 - `-v` finding details and progress.
@@ -23,6 +23,14 @@ Update detection matches what VS Code would offer: it respects the installed
 **VS Code version** (a version whose `engines.vscode` exceeds it is not an
 update). A sweep skips **disabled** extensions (read from VS Code's state DB);
 name one to audit it anyway.
+
+Downloads follow the installed **target platform** (e.g. `darwin-arm64`, read
+from VS Code's install metadata): platform-specific extensions publish one
+package per platform under the same version, so comparing the installed build
+against a foreign platform's package reports false integrity findings. The
+engine selects the Marketplace version entry, the Open VSX endpoint, and the
+GitHub release asset for that platform, and falls back to a platform-neutral
+package when none matches.
 
 ## Verdicts (priority, not a safety judgement)
 

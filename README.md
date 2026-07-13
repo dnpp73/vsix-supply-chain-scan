@@ -55,9 +55,14 @@ command is `/vsix-supply-chain-scan` (the `name` field in `SKILL.md`).
 ## Use
 
 ```
-/vsix-supply-chain-scan                    # audit extensions that have an update
-/vsix-supply-chain-scan ms-python.python   # audit one extension
-/vsix-supply-chain-scan --all              # audit every installed extension (slow; checks local tampering)
+# audit extensions that have an update
+/vsix-supply-chain-scan
+
+# audit specific extensions
+/vsix-supply-chain-scan ms-python.python eamodio.gitlens
+
+# audit every installed extension (slow; checks local tampering)
+/vsix-supply-chain-scan --all
 ```
 
 `-v` adds finding details and progress. The engine writes

@@ -152,9 +152,11 @@ def _fetch_source(meta, source: str, inst: Installed, version, ext_work):
     if not meta.available:
         return None, findings, None, hints
     if source == "marketplace":
-        assets = registry.marketplace_assets(meta, version)
+        assets = registry.marketplace_assets(meta, version, inst.target_platform)
     else:
-        assets = registry.openvsx_assets(inst.id, version if version in meta.versions else meta.latest)
+        assets = registry.openvsx_assets(
+            inst.id, version if version in meta.versions else meta.latest, inst.target_platform
+        )
     if not assets.vsix:
         return None, findings, None, hints
     try:
@@ -221,11 +223,24 @@ def _match_release(releases, version):
     )
 
 
-def _release_vsix_url(release) -> str | None:
-    for asset in release.get("assets") or []:
-        if (asset.get("name") or "").lower().endswith(".vsix"):
+_PLATFORM_TOKEN = re.compile(r"\b(win32|linux|alpine|darwin|web)\b", re.IGNORECASE)
+
+
+def _release_vsix_url(release, target_platform: str | None = None) -> str | None:
+    """The release ``.vsix`` asset to compare against. Platform-specific
+    extensions attach one asset per platform; prefer the installed platform's,
+    then a platform-neutral name, then the first."""
+    assets = [a for a in (release.get("assets") or []) if (a.get("name") or "").lower().endswith(".vsix")]
+    if not assets:
+        return None
+    if target_platform:
+        for asset in assets:
+            if target_platform in asset["name"].lower():
+                return asset.get("browser_download_url")
+    for asset in assets:
+        if not _PLATFORM_TOKEN.search(asset["name"]):
             return asset.get("browser_download_url")
-    return None
+    return assets[0].get("browser_download_url")
 
 
 def _github(inst: Installed, mkt, ovsx, version, primary_tree, ext_work):
@@ -251,7 +266,7 @@ def _github(inst: Installed, mkt, ovsx, version, primary_tree, ext_work):
         findings.append(Finding("github_release", INFO, f"no GitHub release/tag matching {version}", source="github"))
         return findings, artifacts, hints
     findings.append(Finding("github_release", INFO, f"GitHub release found for {version}", source="github"))
-    asset_url = _release_vsix_url(release)
+    asset_url = _release_vsix_url(release, inst.target_platform)
     if not asset_url:
         hints.append(f"GitHub release {version} has no .vsix asset; review https://github.com/{owner}/{name}/releases.")
         return findings, artifacts, hints
