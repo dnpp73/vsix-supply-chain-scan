@@ -27,8 +27,9 @@ extracts the candidate package and builds a dossier:
 
 - **integrity**: recomputes every file's SHA-256 against the signed manifest
   (Marketplace and Open VSX) and checks the published checksum;
-- **provenance**: publisher-GUID change, repository change, delisting, and VS
-  Code's malicious-extensions blocklist;
+- **provenance**: publisher-GUID change, repository change, delisting, a pulled
+  version, a version only Open VSX lists, and VS Code's malicious-extensions
+  blocklist;
 - **consistency**: Marketplace vs Open VSX vs the GitHub release;
 - **content**: hidden-Unicode payloads, native binaries, install hooks,
   obfuscation, new dependencies, and a diff against the installed version.

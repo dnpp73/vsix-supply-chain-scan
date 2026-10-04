@@ -12,6 +12,7 @@ import json
 import os
 import sys
 import time
+from collections import Counter
 from pathlib import Path
 
 import audit
@@ -62,12 +63,33 @@ def _print_dossier(artifacts: dict, hints: list[str]) -> None:
         print(f"        → {hint}")
 
 
+def _github_skipped(results) -> str | None:
+    """One line saying how many extensions went without the GitHub
+    cross-check and why; those results can be CLEAR and hidden from the list."""
+    reasons: Counter[str] = Counter()
+    for r in results:
+        reason = next((f.detail for f in r.findings if f.check == "github_unchecked"), None)
+        if reason is not None:
+            reasons[reason] += 1
+    if not reasons:
+        return None
+    if len(reasons) == 1:
+        because = next(iter(reasons))
+    else:
+        because = "; ".join(f"{reason} ({count})" for reason, count in reasons.most_common())
+    return f"GitHub cross-check skipped for {sum(reasons.values())} extension(s): {because}"
+
+
 def _render(results, out_path, *, verbose: bool, explicit: bool, skipped: int = 0) -> None:
     shown = results if explicit else [r for r in results if r.update or r.verdict != V_CLEAR]
     width = max((len(r.id) for r in shown), default=10)
     print(f"\nvsix-supply-chain-scan: {len(results)} extension(s) checked\n")
     for r in shown:
-        version = r.installed + (f" -> {r.latest}" if r.update and r.latest else "")
+        version = r.installed
+        if r.update and r.latest:
+            version += f" -> {r.latest}"
+        elif r.update is None:
+            version += " -> ? (update status unknown)"
         print(f"  [{r.verdict:<8}] {r.id:<{width}}  {version}")
         for finding in r.findings:
             print(f"        {finding.severity}: {finding.title}")
@@ -83,6 +105,9 @@ def _render(results, out_path, *, verbose: bool, explicit: bool, skipped: int = 
     for r in results:
         counts[r.verdict] = counts.get(r.verdict, 0) + 1
     print("\n  " + ", ".join(f"{k}={counts.get(k, 0)}" for k in (V_CRITICAL, V_FLAGGED, V_CLEAR)))
+    github_skipped = _github_skipped(results)
+    if github_skipped:
+        print(f"  {github_skipped}")
     print(f"  report: {out_path}\n")
 
 

@@ -52,7 +52,7 @@ class Result:
     installed: str | None
     channel: str
     latest: str | None
-    update: bool
+    update: bool | None  # None: the Marketplace lookup failed, so update status is unknown
     audited: bool
     verdict: str
     marketplace: dict

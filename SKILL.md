@@ -49,8 +49,16 @@ This tool triages; you investigate using the dossier. For each extension with
      exfiltration, `child_process`, credential/token access, obfuscation, and
      suspicious new `package.json` dependencies. Diff against
      `artifacts.installed_dir` when useful.
-   - Do every step in `hints`: when a fetch failed, run the suggested `gh`
-     command and compare the release `.vsix` to the extracted payload.
+   - Findings titled `Open VSX:` come from the Open VSX build audited on its
+     own; its changes vs the installed copy are in
+     `artifacts.openvsx.changed_files`.
+   - Do every step in `hints`: when a fetch failed (`"update": null` means the
+     Marketplace lookup failed), re-run the scan with that id. Run a suggested
+     `gh` command (it uses gh's own login and quota) and compare the release
+     `.vsix` to the extracted payload. `github_unchecked` means the GitHub
+     cross-check did not finish, often because the unauthenticated API quota
+     ran out; it does not raise the verdict, so finish it with `gh` where the
+     extension matters.
 3. Report per extension with concrete evidence (file + line); recommend, don't act:
    - `CRITICAL` (integrity mismatch / hidden payload) → do not update / uninstall.
    - `FLAGGED` → what you found and what is still uncertain.

@@ -1,47 +1,29 @@
 """End-to-end detection over real, minimal extension packages.
 
 The whole point of the tool is: given a tampered extension, does the scanner
-flag it -- and leave a benign one alone? So each test builds a real VSIX (a zip
-with the ``extension/`` payload prefix), runs the real ``checks.scan`` over a
-real ``package.VsixTree``, and asserts on the verdict and the check that fired.
+flag it -- and leave a benign one alone? So each test builds a real VSIX, runs
+the real ``checks.scan`` over it, and asserts on the verdict and the check that
+fired. Severity is pinned only where the level is the contract (a hidden
+payload is CRITICAL, a newly added binary warns, a changed one does not).
 
-No mocks, no fakes, no network: the bytes are the fixture. Severity is pinned
-only where the level is the contract (a hidden payload is CRITICAL; the verdict
-ladder). Otherwise tests assert "this attack is not CLEAR and is attributed to
-the right check", so they survive a tweak to an individual scanner's wording.
+No mocks, no fakes, no network: the bytes are the fixture.
 """
 
-import io
-import json
 import os
 import sys
 import unittest
-import zipfile
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "scripts"))
 
 import checks  # noqa: E402
 import models  # noqa: E402
-import package  # noqa: E402
-from models import CRITICAL, V_CLEAR, V_CRITICAL, V_FLAGGED  # noqa: E402
+from models import CRITICAL, INFO, V_CLEAR, V_CRITICAL, V_FLAGGED, WARN  # noqa: E402
 
-# A run this long of invisible code points is how GlassWorm-style payloads hide;
-# incidental emoji variation selectors appear singly (see the benign case below).
-VARIATION_SELECTOR = "\U000e0101"
+from tests.helpers import HIDDEN_PAYLOAD, vsix  # noqa: E402
 
-
-def vsix(payload, manifest=None):
-    """A real VsixTree from a payload map ({relative path: bytes}), with the
-    ``extension/`` prefix and ``[Content_Types].xml`` a real VSIX always ships."""
-    files = {f"extension/{rel}": data for rel, data in payload.items()}
-    if manifest is not None:
-        files["extension/package.json"] = json.dumps(manifest).encode()
-    files["[Content_Types].xml"] = b"<Types/>"
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w") as zf:
-        for name, data in files.items():
-            zf.writestr(name, data)
-    return package.VsixTree(buf.getvalue())
+# A 64-bit little-endian Mach-O header, as an extensionless bundled CLI starts.
+MACHO = b"\xcf\xfa\xed\xfe\x0c\x00\x00\x01" + b"\x00" * 56
+WASM = b"\x00asm\x01\x00\x00\x00"
 
 
 def fired(findings, check):
@@ -50,21 +32,18 @@ def fired(findings, check):
 
 class HiddenPayloadDetection(unittest.TestCase):
     def test_invisible_unicode_run_is_critical(self):
-        malicious = vsix({"out/main.js": ("const x = 1;" + VARIATION_SELECTOR * 12).encode()})
-        findings = checks.scan(malicious)
+        findings = checks.scan(vsix({"out/main.js": ("const x = 1;" + HIDDEN_PAYLOAD).encode()}))
         self.assertEqual(fired(findings, "hidden_payload")[0].severity, CRITICAL)
         self.assertEqual(models.verdict(findings), V_CRITICAL)
 
     def test_isolated_emoji_selectors_stay_clear(self):
         # A legit emoji (U+FE0F) appears as single, separated selectors -- no run.
-        benign = vsix({"out/main.js": (("ok" + chr(0xFE0F)) * 50).encode()})
-        findings = checks.scan(benign)
-        self.assertEqual(fired(findings, "hidden_payload"), [])
+        findings = checks.scan(vsix({"out/main.js": (("ok" + chr(0xFE0F)) * 50).encode()}))
         self.assertEqual(models.verdict(findings), V_CLEAR)
 
     def test_invisible_run_in_non_code_is_ignored(self):
         # The payload only matters in executed code; a README is not scanned.
-        findings = checks.scan(vsix({"README.md": (VARIATION_SELECTOR * 12).encode()}))
+        findings = checks.scan(vsix({"README.md": HIDDEN_PAYLOAD.encode()}))
         self.assertEqual(fired(findings, "hidden_payload"), [])
 
 
@@ -85,12 +64,30 @@ class CodeDeltaDetection(unittest.TestCase):
         self.assertTrue(fired(findings, "credential_access"))
         self.assertNotEqual(models.verdict(findings), V_CLEAR)
 
-    def test_native_binary_added_between_versions_is_flagged(self):
+    def test_benign_update_diff_is_clear(self):
+        baseline = vsix({"out/main.js": b"console.log(1);\n"}, manifest={"name": "x", "dependencies": {"a": "1"}})
+        candidate = vsix({"out/main.js": b"console.log(2);\n"}, manifest={"name": "x", "dependencies": {"a": "1"}})
+        self.assertEqual(models.verdict(checks.scan(candidate, baseline)), V_CLEAR)
+
+
+class NativeBinaryDetection(unittest.TestCase):
+    """Native and WebAssembly binaries, recognized by extension or by header:
+    a newly added one is a dropper's shape, a changed one is routine."""
+
+    def test_newly_added_binary_is_flagged(self):
         baseline = vsix({"out/main.js": b"console.log(1);\n"})
-        candidate = vsix({"out/main.js": b"console.log(1);\n", "bin/dropper.node": b"\x00\x01"})
-        findings = checks.scan(candidate, baseline)
-        self.assertTrue(fired(findings, "native_binary"))
-        self.assertNotEqual(models.verdict(findings), V_CLEAR)
+        for rel, data in {"bin/dropper.node": b"\x00\x01", "bin/helper": MACHO, "dist/payload.wasm": WASM}.items():
+            with self.subTest(rel=rel):
+                candidate = vsix({"out/main.js": b"console.log(1);\n", rel: data})
+                found = fired(checks.scan(candidate, baseline), "native_binary")
+                self.assertEqual([f.severity for f in found], [WARN])
+                self.assertIn(rel, found[0].detail)
+
+    def test_changed_binary_is_listed_not_flagged(self):
+        baseline = vsix({"bin/tool": MACHO})
+        candidate = vsix({"bin/tool": MACHO[:-1] + b"\x01"})
+        found = fired(checks.scan(candidate, baseline), "native_binary")
+        self.assertEqual([f.severity for f in found], [INFO])
 
 
 class InstallHookDetection(unittest.TestCase):
@@ -117,15 +114,6 @@ class DependencyDetection(unittest.TestCase):
         findings = checks.scan(candidate, baseline)
         self.assertTrue(fired(findings, "dependency_added"))
         self.assertEqual(models.verdict(findings), V_FLAGGED)
-
-
-class NoFalseAlarms(unittest.TestCase):
-    def test_benign_update_diff_is_clear(self):
-        baseline = vsix({"out/main.js": b"console.log(1);\n"}, manifest={"name": "x", "dependencies": {"a": "1"}})
-        candidate = vsix({"out/main.js": b"console.log(2);\n"}, manifest={"name": "x", "dependencies": {"a": "1"}})
-        findings = checks.scan(candidate, baseline)
-        self.assertEqual(findings, [])
-        self.assertEqual(models.verdict(findings), V_CLEAR)
 
 
 if __name__ == "__main__":

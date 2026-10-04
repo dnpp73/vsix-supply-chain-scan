@@ -17,15 +17,24 @@ import json
 import re
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, TypeVar
 
-USER_AGENT = "vsix-supply-chain-scan/1.1"
+T = TypeVar("T")
+
+USER_AGENT = "vsix-supply-chain-scan/1.2"
 TIMEOUT = 30
 RETRY_ATTEMPTS = 3
-RETRY_BACKOFF = 0.5  # seconds; exponential (waits 0.5s then 1.0s between attempts)
+RETRY_BACKOFF = 0.5  # seconds; doubles per attempt up to RETRY_BACKOFF_CAP
+RETRY_BACKOFF_CAP = 4.0
+DOWNLOAD_CHUNK = 1 << 16
+DOWNLOAD_ATTEMPT_CAP = 64
+NOT_FOUND = "not found"
 _RETRYABLE_STATUS = frozenset({429, 500, 502, 503, 504})
+_CONTENT_RANGE = re.compile(r"bytes\s+(\d+)-(\d+)/(\d+|\*)")
 
 
 @dataclass
@@ -42,6 +51,12 @@ class ExtMeta:
     raw: dict[str, Any] = field(default_factory=dict)
     error: str | None = None
 
+    @property
+    def unreachable(self) -> bool:
+        """The lookup failed (network, HTTP error), as opposed to the registry
+        answering that it does not list the extension."""
+        return self.error is not None and self.error != NOT_FOUND
+
     def channel_latest(self, allow_prerelease: bool, vscode_version: str | None = None) -> str | None:
         """Newest version installable on this machine: on the requested channel
         (stable installs skip pre-release builds) and engine-compatible with the
@@ -49,11 +64,10 @@ class ExtMeta:
         if not self.available:
             return None
         for version in self.versions:  # newest first
-            if not allow_prerelease and version in self.prerelease_versions:
-                continue
-            if not engine_ok(vscode_version, self.engines.get(version)):
-                continue
-            return version
+            if installable(
+                version in self.prerelease_versions, self.engines.get(version), allow_prerelease, vscode_version
+            ):
+                return version
         return None
 
     def summary(self) -> dict:
@@ -73,9 +87,44 @@ class Assets:
     sha256: str | None = None
 
 
+@dataclass
+class OpenVsxVersion:
+    """One published Open VSX version, read from its per-version endpoint."""
+
+    version: str
+    prerelease: bool = False
+    engine: str | None = None  # engines.vscode
+    assets: Assets = field(default_factory=Assets)
+    error: str | None = None  # the lookup failed; absent builds leave it None
+
+
 # --------------------------------------------------------------------------- #
 # HTTP + version helpers
 # --------------------------------------------------------------------------- #
+class _KeepAliveHTTPSConnection(http.client.HTTPSConnection):
+    """An HTTPS connection that sends no ``Connection`` header.
+
+    urllib adds ``Connection: close`` to every request, so the server closes
+    the connection right after the response. Some paths (proxies in
+    particular) then drop the tail of the response, which surfaces as an
+    ``IncompleteRead``. Without the header the request uses HTTP/1.1
+    persistent connections: the response is delimited by Content-Length or
+    chunked framing, and the client closes the connection once it is read."""
+
+    def request(self, method, url, body=None, headers=None, *, encode_chunked=False):
+        headers = {key: value for key, value in (headers or {}).items() if key.lower() != "connection"}
+        super().request(method, url, body, headers, encode_chunked=encode_chunked)
+
+
+class _KeepAliveHTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, req):
+        return self.do_open(_KeepAliveHTTPSConnection, req, context=self._context)
+
+
+# urllib's opener (environment proxies, redirects, TLS) with keep-alive HTTPS.
+_OPENER = urllib.request.build_opener(_KeepAliveHTTPSHandler())
+
+
 def _is_retryable(exc: Exception) -> bool:
     """Transient failures worth another attempt: truncated reads, timeouts,
     dropped connections, and the handful of retryable HTTP status codes.
@@ -88,43 +137,170 @@ def _is_retryable(exc: Exception) -> bool:
     )
 
 
+def _backoff(attempt: int) -> float:
+    return min(RETRY_BACKOFF * (2**attempt), RETRY_BACKOFF_CAP)
+
+
+def _unwrap_gzip(body: bytes, content_encoding: str | None) -> bytes:
+    """The body decompressed whether the server signalled
+    ``Content-Encoding: gzip`` or sent a raw gzip stream."""
+    if content_encoding == "gzip":
+        body = gzip.decompress(body)
+    if body[:2] == b"\x1f\x8b" and body[:4] != b"PK\x03\x04":
+        with contextlib.suppress(OSError):
+            body = gzip.decompress(body)
+    return body
+
+
+def _retrying(attempt_once: Callable[[], T]) -> T:
+    """Run one HTTP exchange, retrying transient failures (timeouts, dropped
+    connections, a response cut off mid-stream) with capped exponential
+    backoff; the last failure, or the first permanent one, is raised."""
+    for attempt in range(RETRY_ATTEMPTS):
+        try:
+            return attempt_once()
+        except Exception as exc:  # noqa: BLE001
+            if attempt + 1 >= RETRY_ATTEMPTS or not _is_retryable(exc):
+                raise
+            time.sleep(_backoff(attempt))
+    raise AssertionError("RETRY_ATTEMPTS must be positive")
+
+
 def request(url, *, data=None, headers=None, method=None) -> bytes:
-    """HTTP transport shared by every registry and VSIX fetch. Requests gzip --
-    large Marketplace responses are otherwise sent uncompressed and get truncated
-    mid-stream (an ``IncompleteRead``) -- and retries transient failures with
-    exponential backoff. The body is returned decompressed whether the server
-    signalled ``Content-Encoding: gzip`` or sent a raw gzip stream."""
+    """HTTP transport for registry and GitHub API calls. Requests gzip --
+    large Marketplace responses are otherwise sent uncompressed -- and retries
+    transient failures."""
     hdrs = {"User-Agent": USER_AGENT, "Accept-Encoding": "gzip"}
     if headers:
         hdrs.update(headers)
-    last_exc: Exception = RuntimeError("no request attempted")
-    for attempt in range(RETRY_ATTEMPTS):
+
+    def attempt_once() -> bytes:
         req = urllib.request.Request(url, data=data, headers=hdrs, method=method)  # noqa: S310
+        with _OPENER.open(req, timeout=TIMEOUT) as resp:
+            return _unwrap_gzip(resp.read(), resp.headers.get("Content-Encoding"))
+
+    return _retrying(attempt_once)
+
+
+class RangeError(Exception):
+    """A server answered a Range request with something other than the
+    requested part of the resource."""
+
+
+@dataclass
+class ByteRange:
+    data: bytes
+    start: int  # offset of data[0] within the resource
+    total: int  # size of the whole resource
+    url: str  # the URL that answered, after redirects
+
+
+def fetch_range(url, first: int, last: int) -> ByteRange:
+    """Bytes ``first`` through ``last`` (inclusive, clipped to the resource's
+    end) of a resource. A server that ignores Range raises RangeError instead
+    of sending the whole resource. Retries transient failures. Suffix ranges
+    (``bytes=-N``) are not offered: GitHub's release asset host answers them
+    with 501."""
+    spec = f"bytes={first}-{last}"
+    headers = {"User-Agent": USER_AGENT, "Accept-Encoding": "identity", "Range": spec}
+
+    def attempt_once() -> ByteRange:
+        req = urllib.request.Request(url, headers=headers)  # noqa: S310
+        with _OPENER.open(req, timeout=TIMEOUT) as resp:
+            if resp.status != 206:
+                raise RangeError(f"HTTP {resp.status} to Range {spec}")
+            content_range = resp.headers.get("Content-Range") or ""
+            match = _CONTENT_RANGE.match(content_range)
+            if not match or match.group(3) == "*" or int(match.group(1)) != first:
+                raise RangeError(f"Content-Range {content_range!r} does not answer Range {spec}")
+            start, end, total = int(match.group(1)), int(match.group(2)), int(match.group(3))
+            data = resp.read()
+            if len(data) != end - start + 1:
+                raise ConnectionError(f"range closed at {len(data)} of {end - start + 1} bytes")
+            return ByteRange(data=data, start=start, total=total, url=resp.geturl())
+
+    return _retrying(attempt_once)
+
+
+def _download_into(url, received: bytearray, total: int | None) -> tuple[int | None, str | None]:
+    """One GET appending to ``received``, resuming with a Range request when
+    bytes are already held. Returns the total size (when the server states it)
+    and the content encoding. A full response -- the first request, or a server
+    that ignored Range -- replaces whatever was held."""
+    headers = {"User-Agent": USER_AGENT, "Accept-Encoding": "identity"}
+    if received:
+        headers["Range"] = f"bytes={len(received)}-"
+    req = urllib.request.Request(url, headers=headers)  # noqa: S310
+    with _OPENER.open(req, timeout=TIMEOUT) as resp:
+        if resp.status == 206:
+            content_range = _CONTENT_RANGE.match(resp.headers.get("Content-Range") or "")
+            if not content_range or int(content_range.group(1)) != len(received):
+                received.clear()
+                raise ConnectionError(f"misaligned partial response: {resp.headers.get('Content-Range')}")
+            if content_range.group(3) != "*":
+                total = int(content_range.group(3))
+        else:
+            received.clear()
+            length = resp.headers.get("Content-Length") or ""
+            total = int(length) if length.isdigit() else None
+        while chunk := resp.read(DOWNLOAD_CHUNK):
+            received.extend(chunk)
+        return total, resp.headers.get("Content-Encoding")
+
+
+def download(url) -> bytes:
+    """Fetch a package asset (VSIX, signature, checksum). A transfer cut off
+    mid-stream resumes from the received offset with an HTTP Range request
+    rather than starting over, so a large package completes on an unstable
+    network; the Marketplace CDN, Open VSX, and GitHub release hosts all
+    answer Range with 206. Gives up after RETRY_ATTEMPTS consecutive attempts
+    that add no bytes, or DOWNLOAD_ATTEMPT_CAP in all."""
+    received = bytearray()
+    total: int | None = None
+    stalled = 0
+    last_exc: Exception = RuntimeError("no request attempted")
+    for _ in range(DOWNLOAD_ATTEMPT_CAP):
+        before = len(received)
         try:
-            with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:  # noqa: S310
-                body = resp.read()
-                if resp.headers.get("Content-Encoding") == "gzip":
-                    body = gzip.decompress(body)
-            if body[:2] == b"\x1f\x8b" and body[:4] != b"PK\x03\x04":
-                with contextlib.suppress(OSError):
-                    body = gzip.decompress(body)
-            return body
-        except Exception as exc:  # noqa: BLE001
+            total, encoding = _download_into(url, received, total)
+            # a non-chunked response that closes early returns short, without raising
+            if total is None or len(received) >= total:
+                return _unwrap_gzip(bytes(received), encoding)
+            last_exc = ConnectionError(f"connection closed at {len(received)} of {total} bytes")
+        except http.client.IncompleteRead as exc:
+            received.extend(exc.partial)
             last_exc = exc
-            if attempt + 1 >= RETRY_ATTEMPTS or not _is_retryable(exc):
+        except Exception as exc:  # noqa: BLE001
+            if not _is_retryable(exc):
                 raise
-            time.sleep(RETRY_BACKOFF * (2**attempt))
-    raise last_exc
+            last_exc = exc
+        stalled = 0 if len(received) > before else stalled + 1
+        if stalled >= RETRY_ATTEMPTS:
+            break
+        time.sleep(_backoff(stalled))
+    raise ConnectionError(
+        f"download incomplete at {len(received)} of {total if total is not None else 'unknown'} bytes "
+        f"({describe_error(last_exc)})"
+    ) from last_exc
 
 
 def _get_json(url, headers=None) -> Any:
     return json.loads(request(url, headers=headers).decode("utf-8"))
 
 
-def _http_error(exc: Exception) -> str:
+def describe_error(exc: Exception) -> str:
+    """A short, report-ready description of a failed request. A 404 is
+    ``NOT_FOUND`` (absent, not a failure); an exhausted GitHub API quota names
+    its reset time so the reader knows when a re-run can succeed."""
     if isinstance(exc, urllib.error.HTTPError):
-        return "not found" if exc.code == 404 else f"HTTP {exc.code}"
-    return str(exc)
+        if exc.code == 404:
+            return NOT_FOUND
+        if exc.code in (403, 429) and (exc.headers or {}).get("X-RateLimit-Remaining") == "0":
+            reset = (exc.headers or {}).get("X-RateLimit-Reset") or ""
+            when = time.strftime("%H:%M UTC", time.gmtime(int(reset))) if reset.isdigit() else "unknown"
+            return f"GitHub API rate limit exhausted (resets {when})"
+        return f"HTTP {exc.code}"
+    return f"{type(exc).__name__}: {exc}"
 
 
 def split_id(ext_id: str) -> tuple[str, str]:
@@ -146,21 +322,23 @@ def normalize_target_platform(value) -> str | None:
     return None if value in _NO_PLATFORM else value
 
 
+def _fits_platform(build_platform, target_platform: str | None) -> bool:
+    """Whether a build for ``build_platform`` is what VS Code installs on
+    ``target_platform``: a build for exactly that platform, or a
+    platform-neutral one. Another platform's build would report false
+    differences against the installed copy."""
+    build = normalize_target_platform(build_platform)
+    return build is None or build == target_platform
+
+
 def _match_platform_entry(entries: list[dict], target_platform: str | None) -> dict | None:
     """Pick the version entry built for ``target_platform``. Platform-specific
     extensions publish one entry per platform under the same version number;
-    prefer the installed platform's, then a platform-neutral entry, then the
-    first."""
-    if not entries:
-        return None
-    if target_platform:
-        for entry in entries:
-            if normalize_target_platform(entry.get("targetPlatform")) == target_platform:
-                return entry
-    for entry in entries:
-        if normalize_target_platform(entry.get("targetPlatform")) is None:
-            return entry
-    return entries[0]
+    prefer the installed platform's, then a platform-neutral entry. None when
+    only other platforms' builds are listed."""
+    fitting = [entry for entry in entries if _fits_platform(entry.get("targetPlatform"), target_platform)]
+    exact = [entry for entry in fitting if normalize_target_platform(entry.get("targetPlatform")) is not None]
+    return (exact or fitting or [None])[0]
 
 
 def _vkey(version: str) -> tuple:
@@ -194,25 +372,43 @@ def engine_ok(vscode_version: str | None, engine: str | None) -> bool:
     return not is_newer(match.group(0), vscode_version)
 
 
+def installable(prerelease: bool, engine: str | None, allow_prerelease: bool, vscode_version: str | None) -> bool:
+    """Whether VS Code would install this build: on the requested channel
+    (stable installs skip pre-release builds) and engine-compatible."""
+    return (allow_prerelease or not prerelease) and engine_ok(vscode_version, engine)
+
+
 # --------------------------------------------------------------------------- #
 # Open VSX
 # --------------------------------------------------------------------------- #
 OPENVSX_API = "https://open-vsx.org/api"
+OPENVSX_CHANNEL_LOOKUPS = 10  # per-version lookups spent finding the channel's latest build
+_VERSION_KEY = re.compile(r"^\d")
+
+
+def openvsx_versions(all_versions) -> list[str]:
+    """Version numbers from Open VSX ``allVersions``, newest first. The map also
+    carries alias keys (``latest``, ``pre-release``) that are not versions."""
+    return [key for key in (all_versions or {}) if _VERSION_KEY.match(key)]
 
 
 def openvsx_metadata(ext_id: str) -> ExtMeta:
+    """Extension-level metadata. Its ``latest`` is the newest version on any
+    channel (it can be a pre-release), and ``versions`` holds only the newest
+    100 (``allVersions`` is capped), so absence from it does not mean a version
+    is unpublished; per-version data comes from ``openvsx_version``."""
     meta = ExtMeta(source="openvsx")
     namespace, name = split_id(ext_id)
     try:
         data = _get_json(f"{OPENVSX_API}/{namespace}/{name}")
     except Exception as exc:  # noqa: BLE001
-        meta.error = _http_error(exc)
+        meta.error = describe_error(exc)
         return meta
     meta.available = True
     meta.latest = data.get("version")
     meta.publisher_id = data.get("namespace")
     meta.verified = data.get("verified")
-    meta.versions = list((data.get("allVersions") or {}).keys())
+    meta.versions = openvsx_versions(data.get("allVersions"))
     repo = data.get("repository")
     meta.repository = repo.get("url") if isinstance(repo, dict) else repo
     meta.raw = data
@@ -222,7 +418,8 @@ def openvsx_metadata(ext_id: str) -> ExtMeta:
 def _openvsx_version_urls(namespace: str, name: str, version: str | None, target_platform: str | None) -> list[str]:
     """Candidate metadata URLs, most specific first: the platform-qualified
     endpoint (``/{target}/{version}``) before the plain one, which returns an
-    arbitrary platform's build for platform-specific extensions."""
+    arbitrary platform's build for platform-specific extensions (and the
+    platform-neutral build otherwise)."""
     base = f"{OPENVSX_API}/{namespace}/{name}"
     urls = []
     if version and target_platform:
@@ -231,20 +428,70 @@ def _openvsx_version_urls(namespace: str, name: str, version: str | None, target
     return urls
 
 
-def openvsx_assets(ext_id: str, version: str | None, target_platform: str | None = None) -> Assets:
+def openvsx_version_from(data: dict, version: str, target_platform: str | None) -> OpenVsxVersion:
+    """An ``OpenVsxVersion`` from a per-version endpoint response. A build for
+    another platform than ``target_platform`` carries no assets, so it is
+    never audited against the installed copy."""
+    files = data.get("files") or {}
+    fits = _fits_platform(data.get("targetPlatform"), target_platform)
+    return OpenVsxVersion(
+        version=data.get("version") or version,
+        prerelease=bool(data.get("preRelease")),
+        engine=(data.get("engines") or {}).get("vscode"),
+        assets=(
+            Assets(vsix=files.get("download"), signature=files.get("signature"), sha256=files.get("sha256"))
+            if fits
+            else Assets()
+        ),
+    )
+
+
+def openvsx_version(ext_id: str, version: str, target_platform: str | None = None) -> OpenVsxVersion:
+    """One version's build for the installed platform, else its
+    platform-neutral build. A missing platform build 404s and falls through to
+    the plain endpoint, whose answer is used only when it is platform-neutral;
+    any other failure is reported rather than falling back."""
     namespace, name = split_id(ext_id)
     for url in _openvsx_version_urls(namespace, name, version, target_platform):
         try:
-            files = (_get_json(url).get("files")) or {}
-        except Exception:  # noqa: BLE001, S112  # a missing platform build 404s; fall through to the next URL
-            continue
-        if files.get("download"):
-            return Assets(
-                vsix=files.get("download"),
-                signature=files.get("signature"),
-                sha256=files.get("sha256"),
-            )
-    return Assets()
+            data = _get_json(url)
+        except Exception as exc:  # noqa: BLE001
+            error = describe_error(exc)
+            if error == NOT_FOUND:
+                continue
+            return OpenVsxVersion(version=version, error=error)
+        found = openvsx_version_from(data, version, target_platform)
+        if found.assets.vsix:
+            return found
+    return OpenVsxVersion(version=version)
+
+
+def first_installable(
+    candidates: Iterable[OpenVsxVersion], allow_prerelease: bool, vscode_version: str | None
+) -> OpenVsxVersion | None:
+    """The first candidate VS Code would install, or the first failed lookup
+    (so the caller reports it instead of silently skipping a version)."""
+    for candidate in candidates:
+        if candidate.error:
+            return candidate
+        if candidate.assets.vsix and installable(
+            candidate.prerelease, candidate.engine, allow_prerelease, vscode_version
+        ):
+            return candidate
+    return None
+
+
+def openvsx_channel_latest(
+    ext_id: str,
+    meta: ExtMeta,
+    allow_prerelease: bool,
+    vscode_version: str | None = None,
+    target_platform: str | None = None,
+) -> OpenVsxVersion | None:
+    """Open VSX's own newest build on the installed channel, looked up lazily
+    newest first (usually one to three requests)."""
+    lookups = (openvsx_version(ext_id, version, target_platform) for version in meta.versions[:OPENVSX_CHANNEL_LOOKUPS])
+    return first_installable(lookups, allow_prerelease, vscode_version)
 
 
 # --------------------------------------------------------------------------- #
@@ -296,11 +543,11 @@ def marketplace_metadata(ext_id: str) -> ExtMeta:
             request(MARKETPLACE_QUERY, data=body, headers=_MARKETPLACE_HEADERS, method="POST").decode("utf-8")
         )
     except Exception as exc:  # noqa: BLE001
-        meta.error = _http_error(exc)
+        meta.error = describe_error(exc)
         return meta
     extensions = (data.get("results") or [{}])[0].get("extensions") or []
     if not extensions:
-        meta.error = "not found"
+        meta.error = NOT_FOUND
         return meta
     ext = extensions[0]
     publisher = ext.get("publisher") or {}
@@ -326,9 +573,12 @@ def marketplace_metadata(ext_id: str) -> ExtMeta:
 
 
 def marketplace_assets(meta: ExtMeta, version: str | None, target_platform: str | None = None) -> Assets:
+    """The package for exactly ``version``, preferring the installed platform's
+    build. An unlisted version yields no assets: another version's package
+    would make every comparison against the installed copy meaningless."""
     versions = meta.raw.get("versions") or []
     same_version = [v for v in versions if v.get("version") == version]
-    entry = _match_platform_entry(same_version or versions[:1], target_platform)
+    entry = _match_platform_entry(same_version, target_platform)
     if not entry:
         return Assets()
     by_type = {f.get("assetType"): f.get("source") for f in (entry.get("files") or [])}
@@ -354,16 +604,114 @@ def parse_github_repo(repo_url) -> tuple[str, str] | None:
     return (match.group(1), match.group(2)) if match else None
 
 
-def github_releases(repo_url) -> list[dict] | None:
-    parsed = parse_github_repo(repo_url)
-    if not parsed:
+GITHUB_API = "https://api.github.com"
+_GITHUB_HEADERS = {"Accept": "application/vnd.github+json"}
+
+
+@dataclass
+class GithubMatch:
+    """What GitHub holds for one version: a release, a bare tag, or nothing."""
+
+    release: dict | None = None
+    tag: str | None = None
+    sha: str | None = None  # the tag ref's object (a commit, or an annotated tag object)
+    error: str | None = None  # the lookup failed before it could decide
+
+
+def _tag_names(version: str) -> tuple[str, str]:
+    return f"v{version}", version
+
+
+def match_release(releases, version: str | None) -> dict | None:
+    """The release tagged ``version`` or ``v{version}`` in a releases listing."""
+    if not version or not isinstance(releases, list):
         return None
-    owner, name = parsed
+    wanted = set(_tag_names(version))
+    return next((r for r in releases if (r.get("tag_name") or "").strip() in wanted), None)
+
+
+def match_tag(refs, version: str | None) -> tuple[str, str | None] | None:
+    """``(tag, sha)`` for ``version`` or ``v{version}`` in a ``matching-refs``
+    listing (``[{"ref": "refs/tags/v1.0.0", "object": {"sha": ...}}, ...]``)."""
+    if not version or not isinstance(refs, list):
+        return None
+    wanted = {f"refs/tags/{tag}": tag for tag in _tag_names(version)}
+    for ref in refs:
+        tag = wanted.get(ref.get("ref") if isinstance(ref, dict) else None)
+        if tag:
+            return tag, (ref.get("object") or {}).get("sha")
+    return None
+
+
+# How release asset names spell each part of a VS Code target platform
+# (``darwin-arm64`` appears as darwin-arm64, osx-arm64, macOS-arm64, ...).
+_OS_ALIASES = {
+    "darwin": frozenset({"darwin", "osx", "mac", "macos"}),
+    "win32": frozenset({"win32", "windows", "win"}),
+    "linux": frozenset({"linux"}),
+    "alpine": frozenset({"alpine"}),
+    "web": frozenset({"web"}),
+}
+_ARCH_ALIASES = {
+    "x64": frozenset({"x64", "amd64", "x86_64"}),
+    "arm64": frozenset({"arm64", "aarch64"}),
+    "armhf": frozenset({"armhf", "arm32", "armv7"}),
+}
+_ASSET_NAME_SEPARATOR = re.compile(r"[^a-z0-9_]+")
+
+
+def _platform_fit(asset_name: str, target_platform: str | None) -> int:
+    """How well an asset name's words fit the target platform, higher is
+    better: its OS and architecture (3), its OS alone (2), its OS with another
+    architecture (1), no OS (0, the best fit for a platform-neutral target),
+    another OS (-1)."""
+    words = set(_ASSET_NAME_SEPARATOR.split(asset_name.lower()))
+    named_os = {name for name, aliases in _OS_ALIASES.items() if words & aliases}
+    if target_platform is None:
+        return -1 if named_os else 0
+    target_os, _, target_arch = target_platform.partition("-")
+    if named_os - {target_os}:
+        return -1
+    if target_os not in named_os:
+        return 0
+    named_arch = {name for name, aliases in _ARCH_ALIASES.items() if words & aliases}
+    if not named_arch:
+        return 2
+    return 3 if target_arch in named_arch else 1
+
+
+def release_vsix_assets(release: dict, ext_name: str, target_platform: str | None) -> list[dict]:
+    """The release's ``.vsix`` assets in the order to read their identities:
+    names containing the extension's name first, then by how well the name
+    fits the installed platform. The order only saves requests; which asset
+    is the extension's build is decided by the package manifest."""
+    assets = [a for a in (release.get("assets") or []) if (a.get("name") or "").lower().endswith(".vsix")]
+    wanted = ext_name.lower()
+    return sorted(
+        assets,
+        key=lambda a: (wanted not in a["name"].lower(), -_platform_fit(a["name"], target_platform)),
+    )
+
+
+def find_github_release(owner: str, name: str, version: str | None) -> GithubMatch:
+    """Find ``version`` on GitHub at the lowest API cost: the first releases
+    page (one request, the common case), then every tag (one request, no
+    paging), then the release for a found tag, which may sit past the first
+    page or not exist (a repository that tags without publishing releases)."""
+    api = f"{GITHUB_API}/repos/{owner}/{name}"
     try:
-        data = _get_json(
-            f"https://api.github.com/repos/{owner}/{name}/releases?per_page=30",
-            headers={"Accept": "application/vnd.github+json"},
-        )
-    except Exception:  # noqa: BLE001
-        return None
-    return data if isinstance(data, list) else None
+        release = match_release(_get_json(f"{api}/releases?per_page=30", headers=_GITHUB_HEADERS), version)
+        if release:
+            return GithubMatch(release=release, tag=release.get("tag_name"))
+        found = match_tag(_get_json(f"{api}/git/matching-refs/tags/", headers=_GITHUB_HEADERS), version)
+    except Exception as exc:  # noqa: BLE001
+        return GithubMatch(error=describe_error(exc))
+    if not found:
+        return GithubMatch()
+    tag, sha = found
+    try:
+        release = _get_json(f"{api}/releases/tags/{urllib.parse.quote(tag)}", headers=_GITHUB_HEADERS)
+    except Exception as exc:  # noqa: BLE001
+        error = describe_error(exc)
+        return GithubMatch(tag=tag, sha=sha, error=None if error == NOT_FOUND else error)
+    return GithubMatch(release=release if isinstance(release, dict) else None, tag=tag, sha=sha)

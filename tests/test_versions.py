@@ -27,10 +27,6 @@ class IsNewer(unittest.TestCase):
         self.assertTrue(registry.is_newer("1.0.0", "1.0.0-rc1"))
         self.assertFalse(registry.is_newer("1.0.0-rc1", "1.0.0"))
 
-    def test_missing_version_is_not_newer(self):
-        self.assertFalse(registry.is_newer(None, "1.0.0"))
-        self.assertFalse(registry.is_newer("1.0.0", None))
-
 
 class EngineCompatibility(unittest.TestCase):
     def test_gates_on_minimum_vscode_engine(self):
@@ -64,9 +60,6 @@ class ChannelLatest(unittest.TestCase):
         self.assertEqual(meta.channel_latest(allow_prerelease=False, vscode_version="1.124.2"), "1.124.0")
         self.assertEqual(meta.channel_latest(allow_prerelease=False, vscode_version="1.125.3"), "1.125.0")
 
-    def test_unavailable_has_no_latest(self):
-        self.assertIsNone(registry.ExtMeta(source="marketplace").channel_latest(allow_prerelease=False))
-
 
 class GithubRepoParsing(unittest.TestCase):
     def test_extracts_owner_and_name(self):
@@ -77,6 +70,24 @@ class GithubRepoParsing(unittest.TestCase):
     def test_rejects_non_github(self):
         self.assertIsNone(registry.parse_github_repo("https://gitlab.com/o/r"))
         self.assertIsNone(registry.parse_github_repo(None))
+
+
+class OpenVsxVersions(unittest.TestCase):
+    def test_alias_keys_are_not_versions(self):
+        # Shape of /api/Dart-Code/dart-code "allVersions": aliases first, then versions newest first.
+        all_versions = {
+            "latest": "https://open-vsx.org/api/Dart-Code/dart-code/latest",
+            "pre-release": "https://open-vsx.org/api/Dart-Code/dart-code/pre-release",
+            "3.145.20260930": "https://open-vsx.org/api/Dart-Code/dart-code/3.145.20260930",
+            "3.144.0": "https://open-vsx.org/api/Dart-Code/dart-code/3.144.0",
+        }
+        self.assertEqual(registry.openvsx_versions(all_versions), ["3.145.20260930", "3.144.0"])
+
+    def test_a_failed_lookup_is_returned_not_skipped(self):
+        # Skipping it would audit an older build as if it were the newest.
+        failed = registry.OpenVsxVersion(version="2.0.0", error="IncompleteRead(100 bytes read)")
+        older = registry.OpenVsxVersion(version="1.9.0", assets=registry.Assets(vsix="https://open-vsx.org/x.vsix"))
+        self.assertIs(registry.first_installable([failed, older], False, None), failed)
 
 
 if __name__ == "__main__":

@@ -20,7 +20,7 @@ EXTENSIONS_DIR = Path.home() / ".vscode" / "extensions"
 
 # VS Code keeps enablement and version in its global state DB, not in
 # extensions.json. Paths by platform; the first that exists wins.
-_STATE_DB = (
+STATE_DBS = (
     "~/Library/Application Support/Code/User/globalStorage/state.vscdb",
     "~/.config/Code/User/globalStorage/state.vscdb",
 )
@@ -50,10 +50,10 @@ def _repo_of(directory: Path) -> str | None:
     return repo if isinstance(repo, str) else None
 
 
-def _state_ids(key: str) -> set[str]:
+def _state_ids(key: str, state_dbs: Sequence[str]) -> set[str]:
     """Extension ids stored under ``key`` in VS Code's global state DB
     (read-only, never locks). The value is a JSON list of ``{id, ...}``."""
-    for raw in _STATE_DB:
+    for raw in state_dbs:
         path = os.path.expanduser(raw)
         if not os.path.isfile(path):
             continue
@@ -79,13 +79,13 @@ def _state_ids(key: str) -> set[str]:
     return set()
 
 
-def _disabled_ids() -> set[str]:
-    return _state_ids("extensionsIdentifiers/disabled")
+def _disabled_ids(state_dbs: Sequence[str]) -> set[str]:
+    return _state_ids("extensionsIdentifiers/disabled", state_dbs)
 
 
-def _malicious_ids() -> set[str]:
+def _malicious_ids(state_dbs: Sequence[str]) -> set[str]:
     """Extensions VS Code's marketplace flagged malicious (a synced blocklist)."""
-    return _state_ids("extensionsEnablement/malicious")
+    return _state_ids("extensionsEnablement/malicious", state_dbs)
 
 
 def vscode_version() -> str | None:
@@ -104,15 +104,15 @@ def vscode_version() -> str | None:
     return lines[0].strip() if lines else None
 
 
-def _from_extensions_json() -> list[Installed]:
-    data = json.loads((EXTENSIONS_DIR / "extensions.json").read_text())
+def _from_extensions_json(extensions_dir: Path) -> list[Installed]:
+    data = json.loads((extensions_dir / "extensions.json").read_text())
     out: list[Installed] = []
     for entry in data:
         ext_id = (entry.get("identifier") or {}).get("id")
         if not ext_id:
             continue
         meta = entry.get("metadata") or {}
-        directory = EXTENSIONS_DIR / entry.get("relativeLocation", "") if entry.get("relativeLocation") else None
+        directory = extensions_dir / entry.get("relativeLocation", "") if entry.get("relativeLocation") else None
         out.append(
             Installed(
                 id=ext_id,
@@ -127,21 +127,21 @@ def _from_extensions_json() -> list[Installed]:
     return out
 
 
-def _locate_directory(ext_id: str, version: str) -> tuple[Path | None, str | None]:
+def _locate_directory(extensions_dir: Path, ext_id: str, version: str) -> tuple[Path | None, str | None]:
     """The on-disk directory of an installed extension, and the target platform
     it was built for. Platform-specific builds append the platform to the
     directory name (``publisher.name-1.2.3-darwin-arm64``)."""
-    exact = EXTENSIONS_DIR / f"{ext_id}-{version}"
+    exact = extensions_dir / f"{ext_id}-{version}"
     if exact.is_dir():
         return exact, None
     prefix = f"{ext_id}-{version}-"
-    for candidate in sorted(EXTENSIONS_DIR.glob(f"{prefix}*")):
+    for candidate in sorted(extensions_dir.glob(f"{prefix}*")):
         if candidate.is_dir():
             return candidate, normalize_target_platform(candidate.name[len(prefix) :])
     return None, None
 
 
-def _from_code_cli() -> list[Installed]:
+def _from_code_cli(extensions_dir: Path) -> list[Installed]:
     try:
         out = subprocess.run(
             ["code", "--list-extensions", "--show-versions"],  # noqa: S607
@@ -157,7 +157,7 @@ def _from_code_cli() -> list[Installed]:
         ext_id, _, version = line.strip().partition("@")
         if not ext_id or not version:
             continue
-        directory, target_platform = _locate_directory(ext_id, version)
+        directory, target_platform = _locate_directory(extensions_dir, ext_id, version)
         items.append(
             Installed(
                 id=ext_id,
@@ -170,12 +170,22 @@ def _from_code_cli() -> list[Installed]:
     return items
 
 
-def installed(targets: Sequence[str] | None = None) -> list[Installed]:
-    items = _from_extensions_json() if (EXTENSIONS_DIR / "extensions.json").is_file() else _from_code_cli()
+def installed(
+    targets: Sequence[str] | None = None,
+    *,
+    extensions_dir: Path = EXTENSIONS_DIR,
+    state_dbs: Sequence[str] = STATE_DBS,
+) -> list[Installed]:
+    """The installed extensions (``targets`` narrows them by id, ignoring case),
+    with enablement and the blocklist from VS Code's global state DB."""
+    if (extensions_dir / "extensions.json").is_file():
+        items = _from_extensions_json(extensions_dir)
+    else:
+        items = _from_code_cli(extensions_dir)
     if targets:
         wanted = {t.lower() for t in targets}
         items = [i for i in items if i.id.lower() in wanted]
-    disabled, malicious = _disabled_ids(), _malicious_ids()
+    disabled, malicious = _disabled_ids(state_dbs), _malicious_ids(state_dbs)
     for item in items:
         item.enabled = item.id not in disabled
         item.malicious = item.id in malicious

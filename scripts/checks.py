@@ -19,7 +19,14 @@ import package
 from models import CRITICAL, INFO, WARN, Finding
 
 _CODE_EXT = {".js", ".ts", ".mjs", ".cjs", ".jsx", ".tsx"}
-_NATIVE_EXT = {".node", ".dll", ".dylib", ".so", ".exe"}
+# .pyc included: replacing bytecode changes what runs while the .py stays intact.
+_SCRIPT_EXT = {".py", ".pyc", ".sh", ".ps1", ".bat", ".cmd"}
+_NATIVE_EXT = {".node", ".dll", ".dylib", ".so", ".exe", ".wasm"}
+# Executable formats recognised by content, so an extensionless binary
+# (a bundled CLI, a Mach-O helper) is not missed.
+_MACHO_MAGIC = (b"\xfe\xed\xfa\xce", b"\xfe\xed\xfa\xcf", b"\xce\xfa\xed\xfe", b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe")
+_ELF_MAGIC = b"\x7fELF"
+_WASM_MAGIC = b"\x00asm"
 _MAX_READ = 16 * 1024 * 1024
 
 # A long consecutive run of invisible code points encodes a hidden payload;
@@ -56,6 +63,37 @@ def _ext(path: str) -> str:
 
 def _is_code(path: str) -> bool:
     return _ext(path) in _CODE_EXT
+
+
+def _is_executable_format(data: bytes) -> bool:
+    """Mach-O (thin or fat), ELF, PE, or WebAssembly, judged by the header."""
+    if data[:4] in _MACHO_MAGIC or data[:4] in (_ELF_MAGIC, _WASM_MAGIC):
+        return True
+    if data[:2] == b"MZ" and len(data) >= 0x40:
+        pe_offset = int.from_bytes(data[0x3C:0x40], "little")
+        return data[pe_offset : pe_offset + 4] == b"PE\x00\x00"
+    return False
+
+
+def _is_native(tree, rel: str) -> bool:
+    if _ext(rel) in _NATIVE_EXT:
+        return True
+    try:
+        return _is_executable_format(tree.read(rel))
+    except (OSError, KeyError):
+        return False
+
+
+def can_execute(tree, rel: str) -> bool:
+    """Whether a file can run: JavaScript / TypeScript, a script, a native or
+    WebAssembly binary (by extension or header), or a file with a shebang."""
+    if _ext(rel) in _CODE_EXT | _SCRIPT_EXT | _NATIVE_EXT:
+        return True
+    try:
+        data = tree.read(rel)
+    except (OSError, KeyError):
+        return False
+    return data[:2] == b"#!" or _is_executable_format(data)
 
 
 def _text(tree, rel: str) -> str | None:
@@ -194,7 +232,9 @@ def hidden_payload(tree) -> list[Finding]:
 
 
 def native_binaries(tree, baseline=None) -> list[Finding]:
-    native = [r for r in tree.members() if _ext(r) in _NATIVE_EXT]
+    """Native and WebAssembly binaries: newly added ones are a dropper's shape
+    (warn); changed ones are routine in updates but listed for review."""
+    native = sorted(r for r in tree.members() if _is_native(tree, r))
     if not native:
         return []
     if baseline is None:
@@ -207,18 +247,31 @@ def native_binaries(tree, baseline=None) -> list[Finding]:
                 source="local",
             )
         ]
-    newly = [r for r in native if r not in set(baseline.members())]
-    if not newly:
-        return []
-    return [
-        Finding(
-            "native_binary",
-            WARN,
-            f"{len(newly)} native binary file(s) newly added",
-            detail="inspect: " + ", ".join(newly[:6]),
-            source="local",
+    base_members = set(baseline.members())
+    newly = [r for r in native if r not in base_members]
+    changed = [r for r in native if r in base_members and tree.read(r) != baseline.read(r)]
+    findings: list[Finding] = []
+    if newly:
+        findings.append(
+            Finding(
+                "native_binary",
+                WARN,
+                f"{len(newly)} native binary file(s) newly added",
+                detail="inspect: " + ", ".join(newly[:6]),
+                source="local",
+            )
         )
-    ]
+    if changed:
+        findings.append(
+            Finding(
+                "native_binary",
+                INFO,
+                f"{len(changed)} native binary file(s) changed",
+                detail="compare against the upstream build: " + ", ".join(changed[:6]),
+                source="local",
+            )
+        )
+    return findings
 
 
 def code_delta(tree, baseline=None) -> list[Finding]:

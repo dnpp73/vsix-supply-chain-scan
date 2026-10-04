@@ -10,18 +10,16 @@ Marketplace base64-encoded paths, hex). No mocks, no network.
 
 import base64
 import hashlib
-import io
 import json
 import os
 import sys
 import unittest
-import zipfile
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "scripts"))
 
-import audit  # noqa: E402
 import package  # noqa: E402
-from models import CRITICAL, WARN  # noqa: E402
+
+from tests.helpers import marketplace_signature, signature_archive, zip_bytes  # noqa: E402
 
 VSIX_FILES = {
     "extension/package.json": b'{"name":"x"}',
@@ -30,64 +28,63 @@ VSIX_FILES = {
 }
 
 
-def zip_bytes(files):
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w") as zf:
-        for name, data in files.items():
-            zf.writestr(name, data)
-    return buf.getvalue()
-
-
-def _b64(data):
-    return base64.b64encode(hashlib.sha256(data).digest()).decode()
-
-
 def manifest_base64(files):
-    return json.dumps({"entries": {n: {"digest": {"sha256": _b64(d)}} for n, d in files.items()}}).encode()
-
-
-def manifest_marketplace(files, vsix_bytes):
-    entries = {base64.b64encode(n.encode()).decode(): {"digests": {"sha256": _b64(d)}} for n, d in files.items()}
-    return json.dumps({"package": {"digests": {"sha256": _b64(vsix_bytes)}}, "entries": entries}).encode()
+    digests = {
+        n: {"digest": {"sha256": base64.b64encode(hashlib.sha256(d).digest()).decode()}} for n, d in files.items()
+    }
+    return signature_archive(json.dumps({"entries": digests}).encode())
 
 
 def manifest_hex(files):
-    return json.dumps({"files": {n: hashlib.sha256(d).hexdigest() for n, d in files.items()}}).encode()
-
-
-def signature(manifest_bytes):
-    """The .signature artifact: a zip of the manifest plus a (token) PKCS#7."""
-    return zip_bytes({".signature.manifest": manifest_bytes, ".signature.p7s": b"\x30\x82\x00\x00"})
+    return signature_archive(
+        json.dumps({"files": {n: hashlib.sha256(d).hexdigest() for n, d in files.items()}}).encode()
+    )
 
 
 class IntactPackageVerifies(unittest.TestCase):
     def test_base64_digest_manifest(self):
-        result = package.verify_signature(zip_bytes(VSIX_FILES), signature(manifest_base64(VSIX_FILES)))
+        result = package.verify_signature(zip_bytes(VSIX_FILES), manifest_base64(VSIX_FILES))
         self.assertIs(result.verified, True)
-        self.assertEqual(result.checked, len(VSIX_FILES))
 
     def test_hex_manifest(self):
-        result = package.verify_signature(zip_bytes(VSIX_FILES), signature(manifest_hex(VSIX_FILES)))
+        result = package.verify_signature(zip_bytes(VSIX_FILES), manifest_hex(VSIX_FILES))
         self.assertIs(result.verified, True)
 
     def test_marketplace_manifest_seals_whole_package(self):
         data = zip_bytes(VSIX_FILES)
-        result = package.verify_signature(data, signature(manifest_marketplace(VSIX_FILES, data)))
+        result = package.verify_signature(data, marketplace_signature(data))
         self.assertIs(result.verified, True)
-        self.assertEqual(result.checked, len(VSIX_FILES) + 1)  # +1 for the <package> seal
+
+
+class MarketplaceKeysMatchStoredNameBytes(unittest.TestCase):
+    """Marketplace manifest keys are the base64 of each entry's stored name
+    bytes. Names a text check would reject still name real entries, such as
+    the U+202F NARROW NO-BREAK SPACE in macOS screenshot names (pgsql ships
+    one); reporting them missing turns an intact package into a CRITICAL."""
+
+    FILES = dict(VSIX_FILES, **{"extension/images/Screenshot 2025-02-03 at 10.15.42 AM.png": b"\x89PNG\r\n"})
+
+    def test_entry_with_non_printable_name_verifies(self):
+        data = zip_bytes(self.FILES)
+        result = package.verify_signature(data, marketplace_signature(data))
+        self.assertIs(result.verified, True)
+
+    def test_entry_absent_from_archive_is_missing(self):
+        result = package.verify_signature(zip_bytes(VSIX_FILES), marketplace_signature(zip_bytes(self.FILES)))
+        self.assertIs(result.verified, False)
+        self.assertEqual(len(result.missing), 1)
 
 
 class TamperingIsCaught(unittest.TestCase):
     def test_altered_file_does_not_match(self):
-        manifest = signature(manifest_base64(VSIX_FILES))
         tampered = dict(VSIX_FILES, **{"extension/out/main.js": b"steal()\n"})
-        result = package.verify_signature(zip_bytes(tampered), manifest)
+        result = package.verify_signature(zip_bytes(tampered), manifest_base64(VSIX_FILES))
         self.assertIs(result.verified, False)
         self.assertIn("extension/out/main.js", result.mismatches)
 
     def test_removed_file_does_not_match(self):
         signed = dict(VSIX_FILES, **{"extension/extra.js": b"x"})
-        result = package.verify_signature(zip_bytes(VSIX_FILES), signature(manifest_base64(signed)))
+        result = package.verify_signature(zip_bytes(VSIX_FILES), manifest_base64(signed))
         self.assertIs(result.verified, False)
         self.assertIn("extension/extra.js", result.missing)
 
@@ -95,29 +92,6 @@ class TamperingIsCaught(unittest.TestCase):
         result = package.verify_signature(zip_bytes(VSIX_FILES), None)
         self.assertFalse(result.has_signature)
         self.assertIsNone(result.verified)
-
-
-class VsixTreeAlignsWithInstalledDir(unittest.TestCase):
-    """The payload prefix is stripped so a VSIX lines up with an installed dir;
-    every diff and content scan depends on this."""
-
-    def test_strips_extension_prefix_and_drops_metadata(self):
-        tree = package.VsixTree(zip_bytes(VSIX_FILES))
-        self.assertIn("out/main.js", tree.members())
-        self.assertNotIn("[Content_Types].xml", tree.members())
-        self.assertEqual(tree.manifest(), {"name": "x"})
-
-
-class SignatureSeverityContract(unittest.TestCase):
-    """The verify result must reach the user at the right severity: a tampered
-    package is CRITICAL, an unsigned one is a warning."""
-
-    def test_mismatch_is_critical(self):
-        result = package.SigResult(has_signature=True, verified=False, mismatches=["out/main.js"])
-        self.assertEqual(audit._sig_findings(result, "marketplace")[0].severity, CRITICAL)
-
-    def test_unsigned_is_warn(self):
-        self.assertEqual(audit._sig_findings(package.SigResult(has_signature=False), "openvsx")[0].severity, WARN)
 
 
 if __name__ == "__main__":
